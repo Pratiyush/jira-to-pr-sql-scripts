@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# gitlab-read <subcmd> [args]
+#
+# Read-only GitLab wrapper. The ONLY approved path for an agent to pull
+# MR metadata, diffs, or discussion threads from GitLab. Subcommands
+# are strictly whitelisted; anything else exits 2.
+#
+#   gitlab-read mr-view       <mr-number>
+#   gitlab-read mr-diff       <mr-number>
+#   gitlab-read mr-comments   <mr-number>
+#   gitlab-read mr-for-commit <commit-sha>
+#   gitlab-read commit-view   <commit-sha>
+#
+# Every call audits to ~/.local/state/sql-skill/audit.jsonl.
+
+set -euo pipefail
+IFS=$'\n\t'
+umask 077
+
+die() { printf 'gitlab-read: %s\n' "$*" >&2; exit "${2:-1}"; }
+audit() {
+  local status="$1"
+  local dir="${HOME}/.local/state/sql-skill"
+  mkdir -p "$dir"
+  local line
+  line=$(jq -cn \
+    --arg ts "$(date -u +%FT%TZ)" \
+    --arg tool "gitlab-read" \
+    --arg subcmd "${SUB:-}" \
+    --arg target "${TARGET:-}" \
+    --arg status "$status" \
+    --arg ppid "$PPID" \
+    '{ts:$ts, tool:$tool, subcmd:$subcmd, target:$target, status:$status, parent_pid:$ppid}')
+  ( flock -x 9; printf '%s\n' "$line" >&9 ) 9>>"$dir/audit.jsonl"
+}
+
+[[ $# -ge 2 ]] || die "usage: gitlab-read <mr-view|mr-diff|mr-comments|mr-for-commit|commit-view> <arg>" 2
+command -v glab >/dev/null || die "glab not installed" 1
+
+SUB="$1"; TARGET="$2"
+
+# Regex guards: MR numbers must be [0-9]+; SHAs must be hex [0-9a-f]{7,40}.
+case "$SUB" in
+  mr-view|mr-diff|mr-comments)
+    [[ "$TARGET" =~ ^[0-9]+$ ]] || { audit "reject_target"; die "mr number must be digits" 2; }
+    ;;
+  mr-for-commit|commit-view)
+    [[ "$TARGET" =~ ^[0-9a-f]{7,40}$ ]] || { audit "reject_target"; die "commit sha must be 7-40 hex chars" 2; }
+    ;;
+  *)
+    audit "reject_subcmd"; die "unknown subcmd: $SUB" 2 ;;
+esac
+
+case "$SUB" in
+  mr-view)
+    glab mr view "$TARGET" --output json
+    ;;
+  mr-diff)
+    glab mr diff "$TARGET"
+    ;;
+  mr-comments)
+    # /notes returns discussion comments; filter out system notes.
+    glab api "projects/:id/merge_requests/${TARGET}/notes?per_page=100" \
+      | jq -c '[ .[] | select(.system == false) | {id, author: .author.username, created_at, body} ]'
+    ;;
+  mr-for-commit)
+    # GitLab: find the MR that merged a given commit.
+    glab api "projects/:id/repository/commits/${TARGET}/merge_requests" \
+      | jq -c '[ .[] | {iid, title, web_url, merged_at, state} ]'
+    ;;
+  commit-view)
+    glab api "projects/:id/repository/commits/${TARGET}" \
+      | jq -c '{id, title, message, author_name, authored_date, web_url}'
+    ;;
+esac || { audit "glab_error"; die "glab call failed" 1; }
+
+audit "ok"

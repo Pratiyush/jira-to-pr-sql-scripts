@@ -19,7 +19,8 @@ and GitLab **only** through the five wrapper scripts in `bin/`. Raw
 │   ├── jira-transition            # To Do -> In Progress, nothing else
 │   ├── db-query                   # read-only SQL, fail-closed
 │   ├── migration-write            # write under db/migrations/** only
-│   └── gitlab-mr                  # open a draft MR, nothing else
+│   ├── gitlab-mr                  # open a draft MR, nothing else
+│   └── gitlab-read                # read-only GitLab (MR + commit lookup)
 ├── config/env.example             # envs the wrappers require
 ├── db/migrations/
 │   ├── forward/                   # written only via migration-write
@@ -33,7 +34,9 @@ and GitLab **only** through the five wrapper scripts in `bin/`. Raw
     │   ├── templates/             # permitted change shapes
     │   ├── examples/              # canonical + post-merge diffs
     │   └── subagents/             # phase contracts
-    └── sql-conventions-miner/     # offline bootstrap skill
+    ├── sql-conventions-miner/     # offline bootstrap skill
+    │   └── SKILL.md
+    └── reverse-engineer/          # deeper archaeology + self-review
         └── SKILL.md
 ```
 
@@ -93,7 +96,12 @@ jq -c . ~/.local/state/sql-skill/audit.jsonl
 4. **Run the miner.** Once, against a full clone of the migrations
    repo, to fill `conventions.md`, `templates/`, `examples/`, and
    `anti-patterns.md`. DBA reviews the draft.
-5. **Pilot on one ticket.** Feed the agent a low-risk ticket key and
+5. **(Optional) Run `reverse-engineer`.** Deeper archaeology that
+   walks commit → MR → reviewer-comment trails and produces a
+   `coding-standards.md` draft, plus a structured self-review of the
+   runtime skill's SKILL.md / checklist / templates with citations.
+   All outputs land under `.scratch/reverse-engineer/` as drafts.
+6. **Pilot on one ticket.** Feed the agent a low-risk ticket key and
    walk the resulting draft MR end to end before turning the skill on
    broadly.
 

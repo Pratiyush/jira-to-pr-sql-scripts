@@ -9,7 +9,7 @@ contract below.
 
 Converts a Jira Data Center ticket into a **draft** GitLab MR containing
 a paired forward + rollback SQL migration under `db/migrations/`. The
-agent reaches Jira, the database, and GitLab **only** through the five
+agent reaches Jira, the database, and GitLab **only** through the six
 wrapper scripts in `bin/`. It never calls `curl`, `psql`, `glab`, or any
 other network or DB client directly.
 
@@ -26,6 +26,14 @@ Supporting artifacts:
 - `skills/sql-migration/templates/` — the only permitted change shapes
 - `skills/sql-migration/subagents/` — phase contracts for schema
   discovery and code review
+
+Offline / operator-run skills (not invoked per ticket):
+
+- `skills/sql-conventions-miner/SKILL.md` — bootstraps conventions,
+  templates, examples, and anti-patterns from git history.
+- `skills/reverse-engineer/SKILL.md` — deeper archaeology that walks
+  file → commit → MR → reviewer comments, self-reviews this repo's
+  other skills, and emits drafts under `.scratch/reverse-engineer/`.
 
 ## Hard rules (no exceptions)
 
@@ -55,6 +63,7 @@ Only these commands are allowed:
 - `./bin/db-query <sql>` — read-only queries, narrow validation
 - `./bin/migration-write forward|rollback <filename> <content-path>`
 - `./bin/gitlab-mr <title> <description-file>`
+- `./bin/gitlab-read <mr-view|mr-diff|mr-comments|mr-for-commit|commit-view> <arg>` — read-only GitLab (used by the `reverse-engineer` skill)
 - `git checkout -b feature/<KEY>-<slug>`
 - `git add db/migrations/**`
 - `git commit -m "<KEY>: <summary>"`
