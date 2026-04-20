@@ -1,0 +1,10 @@
+.env
+.env.local
+config/env
+.scratch/
+*.scratch.sql
+audit.jsonl
+.DS_Store
+.idea/
+.vscode/
+*.swp

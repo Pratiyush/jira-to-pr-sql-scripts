@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# gitlab-mr <title> <description-file>
+#
+# The ONLY approved path to GitLab. Opens a draft MR on the current branch
+# targeting $GITLAB_DEFAULT_BRANCH (default: main). Forces --draft.
+# Refuses:
+#   - current branch being main/master or not starting with feature/
+#   - title that does not start with <JIRA-KEY>:
+#   - description passed inline (must be a file, prevents secret leakage)
+#   - any attempt to bypass the draft gate.
+# Audits.
+
+set -euo pipefail
+IFS=$'\n\t'
+umask 077
+
+die() { printf 'gitlab-mr: %s\n' "$*" >&2; exit "${2:-1}"; }
+audit() {
+  local status="$1"
+  local dir="${HOME}/.local/state/sql-skill"
+  mkdir -p "$dir"
+  local line
+  line=$(jq -cn \
+    --arg ts "$(date -u +%FT%TZ)" \
+    --arg tool "gitlab-mr" \
+    --arg branch "${BRANCH:-}" \
+    --arg title "${TITLE:-}" \
+    --arg target "${TARGET:-}" \
+    --arg status "$status" \
+    --arg ppid "$PPID" \
+    '{ts:$ts, tool:$tool, branch:$branch, title:$title, target_branch:$target, status:$status, parent_pid:$ppid}')
+  ( flock -x 9; printf '%s\n' "$line" >&9 ) 9>>"$dir/audit.jsonl"
+}
+
+[[ $# -eq 2 ]] || die "usage: gitlab-mr <title> <description-file>" 2
+
+TITLE="$1"; DESC_FILE="$2"
+TARGET="${GITLAB_DEFAULT_BRANCH:-main}"
+
+command -v glab >/dev/null || die "glab not installed" 1
+
+BRANCH=$(git rev-parse --abbrev-ref HEAD)
+case "$BRANCH" in
+  main|master) audit "reject_branch"; die "refusing to open MR from $BRANCH" 2 ;;
+  feature/*) ;;
+  *) audit "reject_branch"; die "branch must start with feature/ (got $BRANCH)" 2 ;;
+esac
+
+if ! [[ "$TITLE" =~ ^[A-Z]+-[0-9]+:[[:space:]].+ ]]; then
+  audit "reject_title"
+  die "title must start with '<JIRA-KEY>: '" 2
+fi
+
+for bad in '--ready' '--no-draft' '--merge' '--remove-source-branch' '--squash-before-merge' '--auto-merge'; do
+  if [[ "$TITLE" == *"$bad"* ]]; then
+    audit "reject_title_flag"; die "title contains forbidden substring: $bad" 2
+  fi
+done
+
+[[ -f "$DESC_FILE" ]] || { audit "desc_missing"; die "description file not found: $DESC_FILE" 2; }
+[[ -L "$DESC_FILE" ]] && { audit "desc_symlink"; die "description file must not be a symlink" 2; }
+
+desc_size=$(wc -c <"$DESC_FILE" | awk '{print $1}')
+(( desc_size <= 65536 )) || { audit "desc_too_large"; die "description file larger than 64 KiB" 2; }
+
+DESC="$(cat "$DESC_FILE")"
+
+glab mr create \
+  --draft \
+  --title "$TITLE" \
+  --description "$DESC" \
+  --target-branch "$TARGET" \
+  --source-branch "$BRANCH" \
+  --yes >&2 || { audit "glab_error"; die "glab mr create failed" 1; }
+
+audit "ok"

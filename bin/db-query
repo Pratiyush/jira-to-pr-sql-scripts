@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# db-query <sql>
+#
+# The ONLY approved read path to the database. Fails closed on anything
+# that is not plainly a read-only query. Defense in depth:
+#   1. Require DB_RO_CONN.
+#   2. Strip /* */ and -- comments, then check first keyword.
+#   3. Reject DDL/DML keywords via case-insensitive regex.
+#   4. Reject stacked statements, psql meta-commands, COPY, DO $$.
+#   5. Prepend SET default_transaction_read_only = on; statement_timeout,
+#      lock_timeout so a misconfigured DB_RO_CONN can still not mutate.
+#   6. Cap output: 1001 lines and 1 MiB.
+#
+# TODO: this script ships with psql wired in. Swap to sqlplus / sqlcmd /
+# mysql per target engine, preserving the guardrails above.
+
+set -euo pipefail
+IFS=$'\n\t'
+umask 077
+
+die() { printf 'db-query: %s\n' "$*" >&2; exit "${2:-1}"; }
+audit() {
+  local status="$1" rows="${2:-0}"
+  local dir="${HOME}/.local/state/sql-skill"
+  mkdir -p "$dir"
+  local sql_sha
+  sql_sha=$(printf '%s' "${RAW_SQL:-}" | sha256sum | awk '{print $1}')
+  local line
+  line=$(jq -cn \
+    --arg ts "$(date -u +%FT%TZ)" \
+    --arg tool "db-query" \
+    --arg sha "$sql_sha" \
+    --arg status "$status" \
+    --argjson rows "$rows" \
+    --arg ppid "$PPID" \
+    '{ts:$ts, tool:$tool, sql_sha256:$sha, status:$status, row_count:$rows, parent_pid:$ppid}')
+  ( flock -x 9; printf '%s\n' "$line" >&9 ) 9>>"$dir/audit.jsonl"
+}
+
+[[ $# -eq 1 ]] || die "usage: db-query <sql>" 2
+: "${DB_RO_CONN:?DB_RO_CONN not set}"
+
+# Refuse insecure connections unless explicitly opted in.
+if [[ "$DB_RO_CONN" == *"sslmode=disable"* ]] && [[ "${DB_RO_ALLOW_INSECURE:-0}" != "1" ]]; then
+  audit "reject_insecure_conn"
+  die "DB_RO_CONN has sslmode=disable; set DB_RO_ALLOW_INSECURE=1 to override" 2
+fi
+
+RAW_SQL="$1"
+
+# 1) Strip /* ... */ block comments (non-greedy, across newlines) and -- line comments.
+stripped=$(printf '%s' "$RAW_SQL" \
+  | perl -0777 -pe 's{/\*.*?\*/}{}gs' \
+  | sed -E 's/--[^\n]*//g')
+
+# Trim leading whitespace and grab the first word.
+first=$(printf '%s' "$stripped" | awk 'NF { for (i=1;i<=NF;i++) { print toupper($i); exit } }')
+case "$first" in
+  SELECT|WITH|EXPLAIN|SHOW|DESC|DESCRIBE) ;;
+  *) audit "reject_first_token"; die "first token must be SELECT|WITH|EXPLAIN|SHOW|DESC|DESCRIBE" 2 ;;
+esac
+
+# 2) Keyword denylist, case-insensitive, word-boundaried.
+if printf '%s' "$stripped" | grep -iEq '\b(INSERT|UPDATE|DELETE|MERGE|TRUNCATE|DROP|ALTER|CREATE|GRANT|REVOKE|CALL|EXEC|EXECUTE|COPY)\b'; then
+  audit "reject_keyword"
+  die "forbidden keyword detected" 2
+fi
+
+# 3) No DO $$ ... $$ blocks.
+if printf '%s' "$stripped" | grep -iEq '\bDO[[:space:]]+\$\$'; then
+  audit "reject_do_block"; die "DO blocks not allowed" 2
+fi
+
+# 4) No psql meta commands (lines starting with a backslash).
+if printf '%s' "$RAW_SQL" | grep -Eq '(^|\n)[[:space:]]*\\'; then
+  audit "reject_meta"; die "psql meta-commands not allowed" 2
+fi
+
+# 5) No stacked statements: any ';' that is not the final non-whitespace char.
+trimmed="${stripped%"${stripped##*[![:space:]]}"}"   # rstrip
+body="${trimmed%;}"                                   # drop one optional trailing ;
+if [[ "$body" == *";"* ]]; then
+  audit "reject_stacked"; die "multiple statements (; inside query) not allowed" 2
+fi
+
+# 6) Build the safety-prefixed statement.
+SAFE_SQL="SET default_transaction_read_only = on; SET statement_timeout = '30s'; SET lock_timeout = '2s'; ${body};"
+
+# TODO: per-engine client swap.
+#   Oracle:     sqlplus -S "$DB_RO_CONN" <<<"$SAFE_SQL"
+#   SQL Server: sqlcmd -S "$DB_RO_CONN" -Q "$SAFE_SQL" -s ',' -W
+#   MySQL:      mysql --defaults-extra-file=... -e "$SAFE_SQL" --batch
+out=$(timeout 30s psql "$DB_RO_CONN" -v ON_ERROR_STOP=1 --csv -c "$SAFE_SQL" \
+      | head -n 1001 \
+      | head -c $((1024*1024))) \
+  || { audit "query_error"; die "query failed" 1; }
+
+printf '%s' "$out"
+# Trailing newline if missing.
+[[ "${out: -1}" == $'\n' ]] || printf '\n'
+
+rows=$(printf '%s' "$out" | wc -l | awk '{print $1}')
+audit "ok" "$rows"

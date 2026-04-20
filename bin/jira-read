@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# jira-read <ISSUE-KEY>
+#
+# Reads a single Jira issue via the Data Center REST v2 API using a PAT.
+# This is the ONLY approved path for an agent to fetch Jira data.
+# Appends an audit line to ~/.local/state/sql-skill/audit.jsonl.
+
+set -euo pipefail
+IFS=$'\n\t'
+umask 077
+
+die() { printf 'jira-read: %s\n' "$*" >&2; exit "${2:-1}"; }
+audit() {
+  local status="$1" extra="${2:-}"
+  local dir="${HOME}/.local/state/sql-skill"
+  mkdir -p "$dir"
+  local line
+  line=$(jq -cn \
+    --arg ts "$(date -u +%FT%TZ)" \
+    --arg tool "jira-read" \
+    --arg key "${KEY:-}" \
+    --arg status "$status" \
+    --arg ppid "$PPID" \
+    --argjson extra "${extra:-null}" \
+    '{ts:$ts, tool:$tool, issue_key:$key, status:$status, parent_pid:$ppid, extra:$extra}')
+  ( flock -x 9; printf '%s\n' "$line" >&9 ) 9>>"$dir/audit.jsonl"
+}
+
+[[ $# -eq 1 ]] || die "usage: jira-read <ISSUE-KEY>" 2
+
+: "${JIRA_BASE_URL:?JIRA_BASE_URL not set}"
+: "${JIRA_PAT:?JIRA_PAT not set}"
+: "${JIRA_PROJECT_KEY:?JIRA_PROJECT_KEY not set}"
+
+[[ "$JIRA_BASE_URL" =~ ^https:// ]] || die "JIRA_BASE_URL must be https" 2
+
+KEY="$1"
+if ! [[ "$KEY" =~ ^${JIRA_PROJECT_KEY}-[0-9]+$ ]]; then
+  audit "reject_key"
+  die "key does not match ^${JIRA_PROJECT_KEY}-[0-9]+$" 2
+fi
+
+if [[ -n "${JIRA_ALLOWED_HOSTS:-}" ]]; then
+  host="${JIRA_BASE_URL#https://}"; host="${host%%/*}"
+  ok=0
+  for h in $JIRA_ALLOWED_HOSTS; do [[ "$host" == "$h" ]] && ok=1; done
+  [[ $ok -eq 1 ]] || { audit "reject_host"; die "host $host not allowlisted" 2; }
+fi
+
+command -v jq >/dev/null || die "jq is required" 1
+
+url="${JIRA_BASE_URL%/}/rest/api/2/issue/${KEY}?fields=summary,description,status,issuetype,labels,components"
+
+# Pass Bearer token via curl config on stdin to keep the PAT out of argv / ps.
+response=$(
+  printf 'header = "Authorization: Bearer %s"\n' "$JIRA_PAT" |
+  curl -K - \
+       --fail --silent --show-error \
+       --max-time 20 --connect-timeout 5 \
+       --proto '=https' --tlsv1.2 \
+       -H "Accept: application/json" \
+       "$url"
+) || { audit "http_error"; die "jira GET failed" 1; }
+
+projected=$(
+  printf '%s' "$response" | jq -c '{
+    key: .key,
+    summary: .fields.summary,
+    status: .fields.status.name,
+    type: .fields.issuetype.name,
+    labels: (.fields.labels // []),
+    components: [(.fields.components // [])[] | .name],
+    description: .fields.description
+  }'
+) || { audit "jq_error"; die "jq projection failed" 1; }
+
+printf '%s\n' "$projected"
+audit "ok"

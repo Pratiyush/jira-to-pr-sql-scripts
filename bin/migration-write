@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# migration-write <forward|rollback> <filename> <path-to-content>
+#
+# The ONLY approved way to create files under db/migrations/**.
+# Refuses to overwrite. Runs sqlfluff lint; removes the file and exits 4
+# if lint fails. Appends an audit line with sha256 of the written file.
+
+set -euo pipefail
+IFS=$'\n\t'
+umask 077
+
+die() { printf 'migration-write: %s\n' "$*" >&2; exit "${2:-1}"; }
+audit() {
+  local status="$1" sha="${2:-}" dest="${3:-}"
+  local dir="${HOME}/.local/state/sql-skill"
+  mkdir -p "$dir"
+  local line
+  line=$(jq -cn \
+    --arg ts "$(date -u +%FT%TZ)" \
+    --arg tool "migration-write" \
+    --arg kind "${KIND:-}" \
+    --arg name "${NAME:-}" \
+    --arg dest "$dest" \
+    --arg sha "$sha" \
+    --arg status "$status" \
+    --arg ppid "$PPID" \
+    '{ts:$ts, tool:$tool, kind:$kind, filename:$name, dest:$dest, sha256:$sha, status:$status, parent_pid:$ppid}')
+  ( flock -x 9; printf '%s\n' "$line" >&9 ) 9>>"$dir/audit.jsonl"
+}
+
+[[ $# -eq 3 ]] || die "usage: migration-write <forward|rollback> <filename> <path-to-content>" 2
+
+MIGRATIONS_ROOT="${MIGRATIONS_ROOT:-./db/migrations}"
+
+KIND="$1"; NAME="$2"; SRC="$3"
+
+case "$KIND" in forward|rollback) ;; *) audit "reject_kind"; die "first arg must be 'forward' or 'rollback'" 2 ;; esac
+
+if ! [[ "$NAME" =~ ^[0-9]{14}__[A-Z]+-[0-9]+__[a-z0-9_]+\.sql$ ]]; then
+  audit "reject_name"
+  die "filename must match ^[0-9]{14}__[A-Z]+-[0-9]+__[a-z0-9_]+\\.sql$" 2
+fi
+
+[[ -f "$SRC" ]] || { audit "src_missing"; die "content file not found: $SRC" 2; }
+[[ -L "$SRC" ]] && { audit "src_symlink"; die "content file must not be a symlink" 2; }
+
+# Size cap: 256 KiB.
+size=$(wc -c <"$SRC" | awk '{print $1}')
+(( size <= 262144 )) || { audit "too_large"; die "content file larger than 256 KiB" 2; }
+
+# Reject CRLF line endings.
+if grep -q $'\r' "$SRC"; then
+  audit "crlf"; die "content file contains CRLF line endings" 2
+fi
+
+# Ensure the target directory exists and compute the resolved absolute path.
+target_dir="${MIGRATIONS_ROOT}/${KIND}"
+mkdir -p "$target_dir"
+
+# Resolve roots for containment check.
+root_abs=$(realpath "$MIGRATIONS_ROOT")
+dir_abs=$(realpath "$target_dir")
+[[ "$dir_abs" == "$root_abs/$KIND" ]] || { audit "root_escape"; die "resolved target dir escapes MIGRATIONS_ROOT" 2; }
+
+# Reject symlinked parents.
+for p in "$MIGRATIONS_ROOT" "$target_dir"; do
+  [[ -L "$p" ]] && { audit "parent_symlink"; die "parent path $p is a symlink" 2; }
+done
+
+DEST="$target_dir/$NAME"
+if [[ -e "$DEST" ]]; then
+  audit "exists" "" "$DEST"
+  die "refusing to overwrite $DEST" 3
+fi
+
+install -m 0644 "$SRC" "$DEST"
+
+# Post-copy: re-verify containment on the actual destination.
+dest_abs=$(realpath "$DEST")
+case "$dest_abs" in
+  "$dir_abs"/*) ;;
+  *) rm -f "$DEST"; audit "dest_escape" "" "$DEST"; die "resolved dest escaped target dir" 2 ;;
+esac
+
+if ! sqlfluff lint --disable-noqa "$DEST" >&2; then
+  rm -f "$DEST"
+  audit "lint_failed" "" "$DEST"
+  die "sqlfluff lint failed; file removed" 4
+fi
+
+sha=$(sha256sum "$DEST" | awk '{print $1}')
+audit "ok" "$sha" "$DEST"
+printf '%s\n' "$DEST"

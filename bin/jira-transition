@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# jira-transition <ISSUE-KEY> <TARGET>
+#
+# The ONLY permitted Jira write. TARGET is whitelisted to the literal
+# string "In Progress". Any other target is refused.
+# Appends an audit line to ~/.local/state/sql-skill/audit.jsonl.
+
+set -euo pipefail
+IFS=$'\n\t'
+umask 077
+
+die() { printf 'jira-transition: %s\n' "$*" >&2; exit "${2:-1}"; }
+audit() {
+  local status="$1"
+  local dir="${HOME}/.local/state/sql-skill"
+  mkdir -p "$dir"
+  local line
+  line=$(jq -cn \
+    --arg ts "$(date -u +%FT%TZ)" \
+    --arg tool "jira-transition" \
+    --arg key "${KEY:-}" \
+    --arg target "${TARGET:-}" \
+    --arg status "$status" \
+    --arg ppid "$PPID" \
+    '{ts:$ts, tool:$tool, issue_key:$key, target:$target, status:$status, parent_pid:$ppid}')
+  ( flock -x 9; printf '%s\n' "$line" >&9 ) 9>>"$dir/audit.jsonl"
+}
+
+[[ $# -eq 2 ]] || die "usage: jira-transition <ISSUE-KEY> <TARGET>" 2
+
+: "${JIRA_BASE_URL:?JIRA_BASE_URL not set}"
+: "${JIRA_PAT:?JIRA_PAT not set}"
+: "${JIRA_PROJECT_KEY:?JIRA_PROJECT_KEY not set}"
+
+[[ "$JIRA_BASE_URL" =~ ^https:// ]] || die "JIRA_BASE_URL must be https" 2
+
+KEY="$1"
+TARGET="$2"
+
+if ! [[ "$KEY" =~ ^${JIRA_PROJECT_KEY}-[0-9]+$ ]]; then
+  audit "reject_key"
+  die "key does not match ^${JIRA_PROJECT_KEY}-[0-9]+$" 2
+fi
+
+# Hard-coded string compare; no pattern match, no case-insensitive.
+if [[ "$TARGET" != "In Progress" ]]; then
+  audit "reject_target"
+  die "only target 'In Progress' is allowed" 2
+fi
+
+command -v jq >/dev/null || die "jq is required" 1
+
+hdr_cfg=$(printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/json"\n' "$JIRA_PAT")
+
+transitions=$(
+  printf '%s' "$hdr_cfg" |
+  curl -K - \
+       --fail --silent --show-error \
+       --max-time 20 --connect-timeout 5 \
+       --proto '=https' --tlsv1.2 \
+       "${JIRA_BASE_URL%/}/rest/api/2/issue/${KEY}/transitions"
+) || { audit "http_error_get"; die "transitions GET failed" 1; }
+
+tid=$(printf '%s' "$transitions" | jq -r --arg name "$TARGET" '
+  .transitions[] | select(.name == $name) | .id' | head -n1)
+
+if [[ -z "${tid}" || "${tid}" == "null" ]]; then
+  audit "transition_not_found"
+  die "transition '$TARGET' not found on $KEY" 3
+fi
+
+payload=$(jq -cn --arg id "$tid" '{transition:{id:$id}}')
+
+printf '%s\nheader = "Content-Type: application/json"\n' "$hdr_cfg" |
+curl -K - \
+     --fail --silent --show-error \
+     --max-time 20 --connect-timeout 5 \
+     --proto '=https' --tlsv1.2 \
+     -X POST \
+     --data "$payload" \
+     "${JIRA_BASE_URL%/}/rest/api/2/issue/${KEY}/transitions" \
+     >/dev/null || { audit "http_error_post"; die "transitions POST failed" 1; }
+
+audit "ok"
+printf 'transitioned %s to %s\n' "$KEY" "$TARGET"
